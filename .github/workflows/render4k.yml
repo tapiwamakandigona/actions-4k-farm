@@ -1,0 +1,191 @@
+name: 4K Render Farm
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: "Number of parallel upscale shards"
+        default: "12"
+      fps_target:
+        description: "Target output fps (interpolated)"
+        default: "48"
+
+env:
+  TARGET_W: 3840
+  TARGET_H: 2160
+
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    outputs:
+      shard_list: ${{ steps.shard.outputs.shard_list }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ffmpeg mesa-vulkan-drivers vulkan-tools libvulkan1 unzip
+
+      - name: Probe input
+        run: |
+          ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate,nb_frames -of default=nw=1 input/input.mp4
+
+      - name: Extract audio + source frames
+        run: |
+          mkdir -p work/src_frames
+          ffmpeg -v error -i input/input.mp4 -vn -c:a copy work/audio.m4a
+          ffmpeg -v error -i input/input.mp4 work/src_frames/f%06d.png
+          ls work/src_frames | wc -l
+
+      - name: Interpolate to target fps (RIFE, lavapipe CPU)
+        id: rife
+        continue-on-error: true
+        timeout-minutes: 45
+        run: |
+          set -e
+          curl -sL -o rife.zip https://github.com/nihui/rife-ncnn-vulkan/releases/download/20221029/rife-ncnn-vulkan-20221029-ubuntu.zip
+          unzip -q rife.zip
+          RIFE_DIR=$(find . -maxdepth 1 -type d -name "rife-ncnn-vulkan*" | head -1)
+          N_SRC=$(ls work/src_frames | wc -l)
+          FPS_T=${{ github.event.inputs.fps_target }}
+          N_OUT=$(( N_SRC * FPS_T / 24 ))
+          mkdir -p work/interp_frames
+          export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          "$RIFE_DIR/rife-ncnn-vulkan" -m "$RIFE_DIR/rife-v4.6" \
+            -i work/src_frames -o work/interp_frames -n "$N_OUT" -f f%06d.png -j 4:4:4
+          GOT=$(ls work/interp_frames | wc -l)
+          echo "rife produced $GOT frames (wanted $N_OUT)"
+          test "$GOT" -eq "$N_OUT"
+
+      - name: Interpolate fallback (ffmpeg minterpolate)
+        if: steps.rife.outcome == 'failure'
+        run: |
+          rm -rf work/interp_frames && mkdir -p work/interp_frames
+          FPS_T=${{ github.event.inputs.fps_target }}
+          ffmpeg -v error -i input/input.mp4 \
+            -vf "minterpolate=fps=${FPS_T}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1" \
+            work/interp_frames/f%06d.png
+          ls work/interp_frames | wc -l
+
+      - name: Shard frames
+        id: shard
+        run: |
+          python3 - <<'PY'
+          import os, math, tarfile, json
+          shards = int("${{ github.event.inputs.shards }}")
+          frames = sorted(os.listdir("work/interp_frames"))
+          per = math.ceil(len(frames) / shards)
+          os.makedirs("work/shards", exist_ok=True)
+          idx = []
+          for s in range(shards):
+              chunk = frames[s*per:(s+1)*per]
+              if not chunk:
+                  continue
+              with tarfile.open(f"work/shards/shard-{s:02d}.tar", "w") as t:
+                  for f in chunk:
+                      t.add(os.path.join("work/interp_frames", f), arcname=f)
+              idx.append(s)
+          with open("shard_list.json", "w") as fh:
+              json.dump(idx, fh)
+          print("shards:", idx, "frames:", len(frames))
+          PY
+          echo "shard_list=$(cat shard_list.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload shard artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: shards
+          path: work/shards/
+          retention-days: 1
+
+      - name: Upload audio
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio
+          path: work/audio.m4a
+          retention-days: 1
+
+  upscale:
+    needs: prep
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: ${{ fromJson(needs.prep.outputs.shard_list) }}
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+          pip -q install torch --index-url https://download.pytorch.org/whl/cpu
+          pip -q install opencv-python-headless numpy
+          curl -sL -O https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth
+
+      - name: Download shard
+        uses: actions/download-artifact@v4
+        with:
+          name: shards
+          path: shards/
+
+      - name: Upscale shard
+        run: |
+          S=$(printf "%02d" ${{ matrix.shard }})
+          mkdir -p in_frames out_frames
+          tar -xf "shards/shard-${S}.tar" -C in_frames
+          python3 scripts/upscale.py in_frames out_frames $TARGET_W $TARGET_H
+
+      - name: Encode segment (near-lossless)
+        run: |
+          S=$(printf "%02d" ${{ matrix.shard }})
+          FPS_T=${{ github.event.inputs.fps_target }}
+          cd out_frames
+          printf "%s\n" *.png | sed "s/^/file '/;s/$/'/" > ../list.txt
+          cd ..
+          ffmpeg -v error -r "$FPS_T" -f concat -safe 0 -i list.txt \
+            -c:v libx264 -preset fast -crf 10 -pix_fmt yuv420p "segment-${S}.mp4"
+
+      - name: Upload segment
+        uses: actions/upload-artifact@v4
+        with:
+          name: segment-${{ matrix.shard }}
+          path: segment-*.mp4
+          retention-days: 1
+
+  stitch:
+    needs: upscale
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install ffmpeg
+        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+
+      - name: Download segments + audio
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "segment-*"
+          path: segs/
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: audio
+          path: audio/
+
+      - name: Concat + final 4K HEVC encode
+        run: |
+          ls -la segs/
+          for f in $(ls segs/segment-*.mp4 | sort); do echo "file '$PWD/$f'"; done > list.txt
+          cat list.txt
+          ffmpeg -v error -f concat -safe 0 -i list.txt -i audio/audio.m4a \
+            -map 0:v:0 -map 1:a:0 \
+            -c:v libx265 -preset veryfast -b:v 25M -maxrate 30M -bufsize 60M \
+            -pix_fmt yuv420p -tag:v hvc1 -c:a copy -shortest final_4k.mp4
+          ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate,bit_rate -of default=nw=1 final_4k.mp4
+
+      - name: Upload final video
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-4k
+          path: final_4k.mp4
+          retention-days: 7
