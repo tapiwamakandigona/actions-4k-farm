@@ -73,14 +73,19 @@ def main():
     torch.set_num_threads(os.cpu_count() or 4)
     model = load_model("realesr-general-x4v3.pth")
     frames = sorted(f for f in os.listdir(in_dir) if f.endswith(".png"))
+    if not frames:
+        sys.exit(f"no .png frames in {in_dir}")
     print(f"{len(frames)} frames -> {tw}x{th}", flush=True)
     t0 = time.time()
     for i, name in enumerate(frames):
         img = cv2.imread(os.path.join(in_dir, name), cv2.IMREAD_COLOR)
+        if img is None:
+            sys.exit(f"cannot read frame {name}")
         up = upscale_frame(model, img)
         if (up.shape[1], up.shape[0]) != (tw, th):
             up = cv2.resize(up, (tw, th), interpolation=cv2.INTER_AREA)
-        cv2.imwrite(os.path.join(out_dir, name), up, [cv2.IMWRITE_PNG_COMPRESSION, 3])
+        if not cv2.imwrite(os.path.join(out_dir, name), up, [cv2.IMWRITE_PNG_COMPRESSION, 3]):
+            sys.exit(f"cannot write frame {name}")
         if i % 10 == 0:
             el = time.time() - t0
             print(f"[{i+1}/{len(frames)}] {el:.0f}s elapsed, {el/(i+1):.1f}s/frame", flush=True)
